@@ -1,0 +1,253 @@
+metadata:
+  name: video-cut-silences
+  version: "1.0.0"
+  description: "Remove silence gaps from a video, keeping only the speech. Accepts the silence_gaps list from video-brief or auto-detects on the fly via ffmpeg silencedetect. Output is a re-encoded MP4 with micro-fades at every cut so you never hear a pop."
+  author: Agentino
+  tags:
+    - video
+    - media
+    - ffmpeg
+    - marketplace
+  license: MIT
+
+spec:
+  input:
+    - name: path
+      type: string
+      description: "Absolute path to the source video."
+      required: true
+    - name: output_path
+      type: string
+      description: "Where to write the cut result (.mp4). Defaults to ``<source>.cut.mp4`` next to the input."
+      required: false
+      default: ""
+    - name: silence_gaps
+      type: object
+      description: "Optional list of pre-detected gaps to cut, each ``{start_s, end_s}``. When empty the skill runs silencedetect itself with the threshold/min-length knobs below. Pass the output of ``video-brief`` straight through for zero re-probing."
+      required: false
+      default: []
+    - name: silence_threshold_db
+      type: integer
+      description: "ffmpeg silencedetect threshold in dBFS (only used when silence_gaps is empty)."
+      required: false
+      default: -30
+    - name: min_silence_s
+      type: number
+      description: "Minimum silence length to cut (seconds). Only used when silence_gaps is empty."
+      required: false
+      default: 0.6
+    - name: keep_padding_s
+      type: number
+      description: "Leave this much audio / video on both sides of every silence window so cuts don't swallow the trailing consonant of a word."
+      required: false
+      default: 0.15
+    - name: crossfade_ms
+      type: integer
+      description: "Audio crossfade length at every cut boundary (0 = hard cut). 30 ms is inaudible but kills clicks."
+      required: false
+      default: 30
+
+  output:
+    type: object
+    description: "Result path, duration stats, and the computed cut list that was actually applied."
+
+  security:
+    sandbox_level: none
+    network_access: false
+    file_access: read-write
+
+  timeout_s: 900.0
+
+  executor:
+    type: python
+    code: |
+      import json
+      import re
+      import shutil
+      import subprocess
+      from pathlib import Path
+
+      src = Path(input["path"]).expanduser().resolve()
+      if not src.is_file():
+          raise FileNotFoundError(f"video file not found: {src}")
+
+      ffprobe = shutil.which("ffprobe")
+      ffmpeg = shutil.which("ffmpeg")
+      if not ffprobe or not ffmpeg:
+          raise RuntimeError(
+              "ffmpeg + ffprobe are required. Install via `brew install ffmpeg` "
+              "(macOS) or `apt install ffmpeg` (Debian/Ubuntu)."
+          )
+
+      # Defensive defaults — template resolution from an upstream pipeline
+      # stage can surface optional inputs as None; coerce back to fallbacks.
+      def _int(key, fallback):
+          v = input.get(key)
+          return int(v) if v is not None else fallback
+      def _float(key, fallback):
+          v = input.get(key)
+          return float(v) if v is not None else fallback
+
+      silence_db = _int("silence_threshold_db", -30)
+      min_silence = _float("min_silence_s", 0.6)
+      padding = max(0.0, _float("keep_padding_s", 0.15))
+      crossfade_ms = max(0, _int("crossfade_ms", 30))
+
+      out = str(input.get("output_path") or "").strip()
+      if out:
+          dst = Path(out).expanduser().resolve()
+      else:
+          dst = src.with_suffix(f".cut{src.suffix}")
+      dst.parent.mkdir(parents=True, exist_ok=True)
+
+      def _run(cmd, *, timeout=300):
+          return subprocess.run(
+              cmd, capture_output=True, text=True, timeout=timeout, check=False
+          )
+
+      # -- 1. Probe duration -------------------------------------------------
+      probe = _run([
+          ffprobe, "-v", "error", "-print_format", "json",
+          "-show_format", str(src),
+      ], timeout=30)
+      if probe.returncode != 0:
+          raise RuntimeError(f"ffprobe failed: {probe.stderr.strip()[:400]}")
+      fmt = (json.loads(probe.stdout or "{}").get("format") or {})
+      total_duration = float(fmt.get("duration", 0.0) or 0.0)
+      if total_duration <= 0:
+          raise RuntimeError("source duration is zero or unknown — cannot cut")
+
+      # -- 2. Resolve silence gaps -------------------------------------------
+      gaps_raw = input.get("silence_gaps") or []
+      gaps: list[tuple[float, float]] = []
+      if isinstance(gaps_raw, list) and gaps_raw:
+          for g in gaps_raw:
+              if not isinstance(g, dict):
+                  continue
+              try:
+                  start = float(g.get("start_s"))
+                  end = float(g.get("end_s"))
+              except (TypeError, ValueError):
+                  continue
+              if end > start >= 0:
+                  gaps.append((start, end))
+      else:
+          # Run silencedetect ourselves.
+          detect = _run([
+              ffmpeg, "-nostdin", "-hide_banner", "-i", str(src),
+              "-af", f"silencedetect=noise={silence_db}dB:d={min_silence}",
+              "-f", "null", "-",
+          ], timeout=max(120, int(total_duration * 0.6) + 30))
+          log = detect.stderr or ""
+          pending = None
+          for line in log.splitlines():
+              m = re.search(r"silence_start:\s*([0-9.]+)", line)
+              if m:
+                  pending = float(m.group(1))
+                  continue
+              m = re.search(
+                  r"silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:", line
+              )
+              if m and pending is not None:
+                  gaps.append((pending, float(m.group(1))))
+                  pending = None
+
+      # Apply padding, clamp to duration, merge overlaps.
+      padded = []
+      for s, e in sorted(gaps):
+          s2 = max(0.0, s + padding)
+          e2 = min(total_duration, e - padding)
+          if e2 > s2:
+              padded.append((s2, e2))
+      merged = []
+      for s, e in padded:
+          if merged and s <= merged[-1][1]:
+              merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+          else:
+              merged.append((s, e))
+
+      # -- 3. Convert gaps → keep segments ----------------------------------
+      keep_segments: list[tuple[float, float]] = []
+      cursor = 0.0
+      for s, e in merged:
+          if s > cursor:
+              keep_segments.append((cursor, s))
+          cursor = max(cursor, e)
+      if cursor < total_duration:
+          keep_segments.append((cursor, total_duration))
+
+      if not keep_segments:
+          raise RuntimeError(
+              "after cutting silences, nothing remains — source may be silent "
+              "end to end or the threshold is misconfigured."
+          )
+
+      # -- 4. Build ffmpeg filter_complex to cut + crossfade ----------------
+      # We use trim/atrim + concat rather than segment files: one pass, no temp,
+      # and ffmpeg handles the re-encode consistently.
+      xf = crossfade_ms / 1000.0
+      v_parts, a_parts = [], []
+      for i, (s, e) in enumerate(keep_segments):
+          v_parts.append(
+              f"[0:v]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS[v{i}]"
+          )
+          a_parts.append(
+              f"[0:a]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS"
+              + (f",afade=t=in:st=0:d={xf},afade=t=out:st={max(0.0, (e - s) - xf):.3f}:d={xf}"
+                 if xf > 0 else "")
+              + f"[a{i}]"
+          )
+      concat_inputs = "".join(f"[v{i}][a{i}]" for i in range(len(keep_segments)))
+      filter_complex = (
+          ";".join(v_parts + a_parts)
+          + ";"
+          + f"{concat_inputs}concat=n={len(keep_segments)}:v=1:a=1[outv][outa]"
+      )
+
+      # -- 5. Run ffmpeg ----------------------------------------------------
+      render_cmd = [
+          ffmpeg, "-nostdin", "-hide_banner",
+          "-i", str(src),
+          "-filter_complex", filter_complex,
+          "-map", "[outv]",
+          "-map", "[outa]",
+          "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+          "-c:a", "aac", "-b:a", "192k",
+          "-movflags", "+faststart",
+          "-y",
+          str(dst),
+      ]
+      render = _run(render_cmd, timeout=max(300, int(total_duration * 2) + 60))
+      if render.returncode != 0:
+          raise RuntimeError(
+              f"ffmpeg render failed: {render.stderr.strip()[-600:]}"
+          )
+
+      # -- 6. Probe output for final stats ---------------------------------
+      probe_out = _run([
+          ffprobe, "-v", "error", "-print_format", "json",
+          "-show_format", str(dst),
+      ], timeout=30)
+      out_dur = 0.0
+      if probe_out.returncode == 0:
+          out_fmt = json.loads(probe_out.stdout or "{}").get("format") or {}
+          out_dur = float(out_fmt.get("duration", 0.0) or 0.0)
+
+      cut_total = sum(e - s for s, e in merged)
+      result = {
+          "input_path": str(src),
+          "output_path": str(dst),
+          "input_duration_s": round(total_duration, 3),
+          "output_duration_s": round(out_dur, 3),
+          "removed_seconds": round(cut_total, 3),
+          "removed_pct": round(cut_total / total_duration * 100, 1)
+          if total_duration > 0 else 0.0,
+          "segments_kept": [
+              {"start_s": round(s, 3), "end_s": round(e, 3)}
+              for s, e in keep_segments
+          ],
+          "gaps_cut": [
+              {"start_s": round(s, 3), "end_s": round(e, 3)}
+              for s, e in merged
+          ],
+      }
