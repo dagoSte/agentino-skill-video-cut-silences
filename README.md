@@ -4,7 +4,7 @@
 
 An Agentino skill that takes a local video or audio file, detects (or accepts) silence windows, and writes a re-encoded MP4 with those windows cut out and a configurable micro-fade at every boundary so the result has zero clicks or pops.
 
-Designed to chain directly from [`video-brief`](https://github.com/dagoSte/agentino-skill-video-brief): pass `video-brief.silence_gaps` straight to this skill's `silence_gaps` input and skip the re-probe. Standalone mode auto-detects silences via `ffmpeg silencedetect`.
+Designed to chain directly from [`video-brief`](https://github.com/agentino-os/agentino-skill-video-brief): pass `video-brief.silence_gaps` straight to this skill's `silence_gaps` input and skip the re-probe. Standalone mode auto-detects silences via `ffmpeg silencedetect`.
 
 ## Install
 
@@ -14,7 +14,7 @@ Requires [Agentino](https://github.com/dagoSte/agentino) ≥ `1.2.0-rc.1` and a 
 brew install ffmpeg                                                    # macOS
 # sudo apt install ffmpeg                                              # Debian / Ubuntu
 
-agentino marketplace install dagoSte/agentino-skill-video-cut-silences
+agentino marketplace install agentino-os/agentino-skill-video-cut-silences
 agentino skill show video-cut-silences
 ```
 
@@ -45,7 +45,7 @@ agentino skill exec video-cut-silences --input-json "$(echo "$BRIEF" | jq '{
 }')"
 ```
 
-Or use the one-shot pipeline [`video-auto-trim`](https://github.com/dagoSte/agentino-pipeline-video-auto-trim) which wires both together for you.
+Or use the one-shot pipeline [`video-auto-trim`](https://github.com/agentino-os/agentino-pipeline-video-auto-trim) which wires both together for you.
 
 ### Example output
 
@@ -68,6 +68,14 @@ Or use the one-shot pipeline [`video-auto-trim`](https://github.com/dagoSte/agen
   ]
 }
 ```
+
+## Use with agentino run
+
+```bash
+agentino run "remove silences from /tmp/talk.mp4 to /tmp/talk.cut.mp4"
+```
+
+The LLM planner picks this skill on phrases like "trim silence", "cut pauses", "remove dead air" — the source and destination paths are parsed from the prose itself.
 
 ## Inputs
 
